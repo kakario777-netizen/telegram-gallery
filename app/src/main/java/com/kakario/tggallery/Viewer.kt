@@ -185,6 +185,12 @@ fun TopBar(m: MediaItem, sub: String, rotLocked: Boolean, onRot: () -> Unit, onC
 private fun buildPlayer(ctx: Context, m: MediaItem): ExoPlayer =
     ExoPlayer.Builder(ctx).also { Streams.start(m) }
         .setMediaSourceFactory(ProgressiveMediaSource.Factory(DataSource.Factory { TdDataSource() }))
+        // 앞쪽을 넉넉히(최대 2분) 미리 받아 두고, 끊겼다 다시 이어갈 땐 5초 쌓이면 재생
+        .setLoadControl(
+            androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                .setBufferDurationsMs(30_000, 120_000, 1_500, 5_000)
+                .build()
+        )
         .setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000)
         .build().apply {
             setMediaItem(ExoItem.fromUri("td://file/${m.main.id}?size=${if (m.main.size > 0) m.main.size else m.main.expectedSize}"))
@@ -231,11 +237,17 @@ fun VideoPage(
     var hintTick by remember { mutableIntStateOf(0) }
     var fit by remember { mutableStateOf(true) }
     var ended by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
     DisposableEffect(player) {
         val l = object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying || player.playWhenReady }
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                failed = error.cause?.message ?: error.errorCodeName
+                buffering = false
+                controls = true
+            }
             override fun onPlaybackStateChanged(state: Int) {
                 buffering = state == Player.STATE_BUFFERING
                 ended = state == Player.STATE_ENDED
@@ -350,7 +362,28 @@ fun VideoPage(
                 }
         )
 
-        if (buffering && !ended) CircularProgressIndicator(Modifier.align(Alignment.Center), color = Color.White)
+        if (buffering && !ended && failed == null) {
+            Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                CircularProgressIndicator(color = Color.White)
+                val ahead = ((player.bufferedPosition - pos) / 1000).coerceAtLeast(0)
+                Text("불러오는 중 · ${ahead}초 받아둠", color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+            }
+        }
+        failed?.let { msg ->
+            Column(
+                Modifier.align(Alignment.Center).background(Color(0xCC000000), RoundedCornerShape(12.dp)).padding(18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("재생이 멈췄어요", color = Color.White, fontWeight = FontWeight.Bold)
+                Text(msg, color = Color(0xBBFFFFFF), fontSize = 12.sp, modifier = Modifier.padding(vertical = 6.dp))
+                Button(onClick = {
+                    failed = null
+                    Streams.start(m)
+                    val at = player.currentPosition
+                    player.prepare(); player.seekTo(at); player.playWhenReady = true
+                }) { Text("이어서 다시 시도") }
+            }
+        }
 
         hint?.let {
             Text(

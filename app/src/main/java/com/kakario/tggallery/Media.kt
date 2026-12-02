@@ -187,41 +187,59 @@ class TdDataSource : BaseDataSource(true) {
             throw IOException(e.message)
         }
 
+    /** 이미 받아둔 것으로 확인된 끝 위치 — 이 안쪽은 텔레그램에 다시 묻지 않고 바로 읽음 */
+    private var readyEnd = 0L
+
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
         if (remaining <= 0) return C.RESULT_END_OF_INPUT
         var waited = 0L
+        var lastAsk = 0L
         while (true) {
             // 화면을 나간 영상이면 즉시 멈춤 (뒤에서 계속 받기를 다시 요청하지 않게)
             if (!Streams.isActive(fileId) || Thread.currentThread().isInterrupted) throw InterruptedIOException("재생 종료됨")
-            val avail = call(TdApi.GetFileDownloadedPrefixSize(fileId, pos)).size
-            if (avail > 0) {
-                val r = raf ?: RandomAccessFile(call(TdApi.GetFile(fileId)).local.path, "r").also { raf = it }
-                val n = minOf(length.toLong(), avail, remaining).toInt()
-                r.seek(pos)
-                val got = r.read(buffer, offset, n)
-                if (got > 0) {
-                    pos += got
-                    remaining -= got
-                    bytesTransferred(got)
-                    return got
+            if (readyEnd <= pos) {
+                val avail = call(TdApi.GetFileDownloadedPrefixSize(fileId, pos)).size
+                if (avail > 0) readyEnd = pos + avail
+            }
+            if (readyEnd > pos) {
+                val r = raf ?: run {
+                    val path = call(TdApi.GetFile(fileId)).local.path
+                    if (path.isNullOrEmpty()) null else RandomAccessFile(path, "r").also { raf = it }
+                }
+                if (r != null) {
+                    val n = minOf(length.toLong(), readyEnd - pos, remaining).toInt()
+                    r.seek(pos)
+                    val got = r.read(buffer, offset, n)
+                    if (got > 0) {
+                        pos += got
+                        remaining -= got
+                        bytesTransferred(got)
+                        return got
+                    }
+                    readyEnd = pos
                 }
             }
+            val step = if (waited < 1000) 30L else 120L
             try {
-                Thread.sleep(40)
+                Thread.sleep(step)
             } catch (e: InterruptedException) {
                 throw InterruptedIOException()
             }
-            waited += 40
-            // 다른 위치로 받던 중이면 이 위치부터 다시 받도록 요청
-            if (waited % 2000 == 0L && Streams.isActive(fileId)) Td.sendAsync(TdApi.DownloadFile(fileId, 32, pos, 0, false))
-            if (waited > 90_000) throw IOException("영상 불러오기 시간 초과")
+            waited += step
+            // 3초 동안 한 바이트도 안 들어오면 이 위치부터 받도록 다시 요청
+            if (waited - lastAsk >= 3000 && Streams.isActive(fileId)) {
+                lastAsk = waited
+                Td.sendAsync(TdApi.DownloadFile(fileId, 32, pos, 0, false))
+            }
+            if (waited > 60_000) throw IOException("영상을 1분 동안 받지 못했어요")
         }
     }
 
     override fun getUri(): Uri? = uri
 
     override fun close() {
+        readyEnd = 0
         try {
             raf?.close()
         } catch (_: IOException) {
