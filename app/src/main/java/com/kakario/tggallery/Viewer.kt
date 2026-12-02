@@ -183,7 +183,7 @@ fun TopBar(m: MediaItem, sub: String, rotLocked: Boolean, onRot: () -> Unit, onC
 
 @androidx.annotation.OptIn(UnstableApi::class)
 private fun buildPlayer(ctx: Context, m: MediaItem): ExoPlayer =
-    ExoPlayer.Builder(ctx)
+    ExoPlayer.Builder(ctx).also { Streams.start(m) }
         .setMediaSourceFactory(ProgressiveMediaSource.Factory(DataSource.Factory { TdDataSource() }))
         .setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000)
         .build().apply {

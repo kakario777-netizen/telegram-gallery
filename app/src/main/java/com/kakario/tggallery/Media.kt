@@ -174,6 +174,7 @@ class TdDataSource : BaseDataSource(true) {
         val size = dataSpec.uri.getQueryParameter("size")?.toLongOrNull() ?: 0L
         pos = dataSpec.position
         remaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) dataSpec.length else size - pos
+        if (!Streams.isActive(fileId)) throw IOException("재생 종료됨")
         Td.sendAsync(TdApi.DownloadFile(fileId, 32, pos, 0, false))
         transferStarted(dataSpec)
         return remaining
@@ -191,6 +192,8 @@ class TdDataSource : BaseDataSource(true) {
         if (remaining <= 0) return C.RESULT_END_OF_INPUT
         var waited = 0L
         while (true) {
+            // 화면을 나간 영상이면 즉시 멈춤 (뒤에서 계속 받기를 다시 요청하지 않게)
+            if (!Streams.isActive(fileId) || Thread.currentThread().isInterrupted) throw InterruptedIOException("재생 종료됨")
             val avail = call(TdApi.GetFileDownloadedPrefixSize(fileId, pos)).size
             if (avail > 0) {
                 val r = raf ?: RandomAccessFile(call(TdApi.GetFile(fileId)).local.path, "r").also { raf = it }
@@ -211,7 +214,7 @@ class TdDataSource : BaseDataSource(true) {
             }
             waited += 40
             // 다른 위치로 받던 중이면 이 위치부터 다시 받도록 요청
-            if (waited % 2000 == 0L) Td.sendAsync(TdApi.DownloadFile(fileId, 32, pos, 0, false))
+            if (waited % 2000 == 0L && Streams.isActive(fileId)) Td.sendAsync(TdApi.DownloadFile(fileId, 32, pos, 0, false))
             if (waited > 90_000) throw IOException("영상 불러오기 시간 초과")
         }
     }
@@ -232,19 +235,37 @@ class TdDataSource : BaseDataSource(true) {
 }
 
 
-/** 스트리밍 정리: 영상 화면을 나가면 받기를 멈추고 임시 파일도 지움 (다운로드 요청한 파일은 제외) */
+/**
+ * 스트리밍 관리: 한 번에 한 영상만 받음.
+ * 새 영상을 열면 이전 영상 받기는 바로 끊고, 화면을 나가면 받기 중지 + 임시 파일 삭제 (다운로드 요청한 파일은 제외)
+ */
 object Streams {
     private val scope = CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    private val active = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
 
-    fun stop(m: MediaItem) {
+    fun isActive(id: Int) = id in active
+
+    private fun requested(id: Int) =
+        Downloader.entries.value.any { it.item.main.id == id && (it.st == Downloader.St.RUN || it.st == Downloader.St.WAIT) }
+
+    /** 새 영상 재생 시작: 다른 영상 스트리밍은 전부 끊기 */
+    fun start(m: MediaItem) {
         val id = m.main.id
-        val busy = Downloader.entries.value.any { it.item.main.id == id && (it.st == Downloader.St.RUN || it.st == Downloader.St.WAIT) }
-        if (busy) return
+        active.filter { it != id }.forEach { cut(it) }
+        active.add(id)
+    }
+
+    fun stop(m: MediaItem) = cut(m.main.id)
+
+    private fun cut(id: Int) {
+        active.remove(id)
+        if (requested(id)) return
         scope.launch {
             repeat(2) {
+                if (id in active) return@launch // 그새 다시 열었으면 건드리지 않음
                 Td.sendAsync(TdApi.CancelDownloadFile(id, false))
                 Td.sendAsync(TdApi.DeleteFile(id))
-                kotlinx.coroutines.delay(1500)
+                kotlinx.coroutines.delay(1200)
             }
         }
     }
