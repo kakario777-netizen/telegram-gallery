@@ -49,13 +49,17 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.toIntRect
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.drinkless.tdlib.TdApi
 import java.io.File
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.ZoneId
 import java.util.Date
 import java.util.Locale
 import kotlin.math.log10
@@ -114,6 +118,55 @@ fun HiddenScreen() {
     MediaBrowser("무시한 자료", all, loading, null, null, onBack = { Nav.pop() }, mode = Mode.HIDDEN)
 }
 
+class ListView(val list: List<MediaItem>, val cells: List<Cell>, val sort: Sort)
+
+private fun arrange(
+    all: List<MediaItem>, sort: Sort, kind: KindF, dur: DurF, date: DateF, query: String, hidden: Set<String>,
+): ListView {
+    val now = System.currentTimeMillis() / 1000
+    val list = all.filter {
+        it.uid !in hidden &&
+            when (kind) {
+                KindF.ALL -> true
+                KindF.PHOTO -> it.kind == Kind.PHOTO
+                KindF.VIDEO -> it.kind == Kind.VIDEO
+                KindF.GIF -> it.kind == Kind.GIF
+            } &&
+            (dur == DurF.ALL || (it.kind != Kind.PHOTO && it.duration in dur.min..dur.max)) &&
+            when {
+                date.days > 0 -> it.date >= now - date.days * 86400L
+                date.days < 0 -> it.date < now + date.days * 86400L
+                else -> true
+            } &&
+            (query.isBlank() || it.caption.contains(query, true) || it.fileName.contains(query, true))
+    }.let { s ->
+        when (sort) {
+            Sort.NEW -> s.sortedByDescending { it.date }
+            Sort.OLD -> s.sortedBy { it.date }
+            Sort.LONG -> s.sortedByDescending { it.duration }
+            Sort.SHORT -> s.sortedWith(compareBy<MediaItem> { it.kind == Kind.PHOTO }.thenBy { it.duration })
+            Sort.BIG -> s.sortedByDescending { it.size }
+            Sort.SMALL -> s.sortedBy { it.size }
+        }
+    }
+    val cells = ArrayList<Cell>(list.size + 64)
+    val byMonth = sort == Sort.NEW || sort == Sort.OLD
+    val zone = ZoneId.systemDefault()
+    var from = 0L
+    var until = 0L
+    list.forEachIndexed { i, m ->
+        // 같은 달이면 날짜 계산을 건너뜀
+        if (byMonth && (m.date < from || m.date >= until)) {
+            val first = Instant.ofEpochSecond(m.date.toLong()).atZone(zone).toLocalDate().withDayOfMonth(1)
+            from = first.atStartOfDay(zone).toEpochSecond()
+            until = first.plusMonths(1).atStartOfDay(zone).toEpochSecond()
+            cells += Header("${first.year}년 ${first.monthValue}월")
+        }
+        cells += Entry(m, i)
+    }
+    return ListView(list, cells, sort)
+}
+
 /** 정렬·필터·격자·여러 장 선택이 들어간 공용 화면 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -132,53 +185,15 @@ fun MediaBrowser(
     val hidden by Prefs.hidden.collectAsState()
     val ctx = LocalContext.current
 
-    val list = remember(all, sort, kind, dur, date, query, if (mode == Mode.NORMAL) hidden else null) {
-        val now = System.currentTimeMillis() / 1000
-        all.asSequence()
-            .filter { mode == Mode.HIDDEN || it.uid !in hidden }
-            .filter {
-                when (kind) {
-                    KindF.ALL -> true
-                    KindF.PHOTO -> it.kind == Kind.PHOTO
-                    KindF.VIDEO -> it.kind == Kind.VIDEO
-                    KindF.GIF -> it.kind == Kind.GIF
-                }
-            }
-            .filter { dur == DurF.ALL || (it.kind != Kind.PHOTO && it.duration in dur.min..dur.max) }
-            .filter {
-                when {
-                    date.days > 0 -> it.date >= now - date.days * 86400L
-                    date.days < 0 -> it.date < now + date.days * 86400L
-                    else -> true
-                }
-            }
-            .filter { query.isBlank() || it.caption.contains(query, true) || it.fileName.contains(query, true) }
-            .let { s ->
-                when (sort) {
-                    Sort.NEW -> s.sortedByDescending { it.date }
-                    Sort.OLD -> s.sortedBy { it.date }
-                    Sort.LONG -> s.sortedByDescending { it.duration }
-                    Sort.SHORT -> s.sortedWith(compareBy<MediaItem> { it.kind == Kind.PHOTO }.thenBy { it.duration })
-                    Sort.BIG -> s.sortedByDescending { it.size }
-                    Sort.SMALL -> s.sortedBy { it.size }
-                }
-            }
-            .toList()
-    }
-    val cells = remember(list, sort) {
-        val out = ArrayList<Cell>(list.size + 64)
-        val byMonth = sort == Sort.NEW || sort == Sort.OLD
-        val fmt = SimpleDateFormat("yyyy년 M월", Locale.KOREA)
-        var last = ""
-        list.forEachIndexed { i, m ->
-            if (byMonth) {
-                val h = fmt.format(Date(m.date * 1000L))
-                if (h != last) { out += Header(h); last = h }
-            }
-            out += Entry(m, i)
+    // 정렬·거르기는 화면을 막지 않게 뒤에서 계산
+    var view by remember { mutableStateOf<ListView?>(null) }
+    LaunchedEffect(all, sort, kind, dur, date, query, if (mode == Mode.NORMAL) hidden else null) {
+        view = withContext(Dispatchers.Default) {
+            arrange(all, sort, kind, dur, date, query, if (mode == Mode.NORMAL) hidden.keys else emptySet())
         }
-        out
     }
+    val list = view?.list ?: emptyList()
+    val cells = view?.cells ?: emptyList()
     val selMode = selected.isNotEmpty()
     BackHandler(enabled = selMode) { selected = emptySet() }
     BackHandler(enabled = !selMode && searching) { query = ""; searching = false }
@@ -261,12 +276,14 @@ fun MediaBrowser(
         }
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         err?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp)) }
-        if (!loading && list.isEmpty()) {
+        if (view == null) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+        } else if (!loading && list.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(if (mode == Mode.HIDDEN) "무시한 자료가 없어요" else "조건에 맞는 사진·영상이 없어요")
             }
         } else {
-            MediaGrid(cells, sort, selected, { selected = it }) { Nav.open(list, it) }
+            MediaGrid(cells, view?.sort ?: sort, selected, { selected = it }) { Nav.open(list, it) }
         }
     }
 }
@@ -535,7 +552,13 @@ fun TdImage(file: TdApi.File?, mini: ByteArray?, priority: Int, modifier: Modifi
         mutableStateOf(file?.local?.takeIf { it.isDownloadingCompleted && it.path.isNotEmpty() && File(it.path).exists() }?.path)
     }
     LaunchedEffect(file?.id) {
-        if (path == null && file != null) path = runCatching { Td.download(file, priority) }.getOrNull()
+        // 받기에 실패하면 간격을 늘려가며 다시 시도 (화면에서 사라지면 자동으로 멈춤)
+        var tries = 0
+        while (path == null && file != null && tries < 6) {
+            if (tries > 0) delay(1000L * tries * tries)
+            tries++
+            path = try { Td.download(file, priority) } catch (e: TdError) { null }
+        }
     }
     Box(modifier) {
         if (miniBmp != null) Image(miniBmp, null, Modifier.fillMaxSize(), contentScale = scale)

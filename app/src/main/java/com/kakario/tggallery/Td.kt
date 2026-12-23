@@ -140,7 +140,7 @@ object Td {
             systemLanguageCode = "ko"
             deviceModel = Build.MODEL ?: "Android"
             systemVersion = Build.VERSION.RELEASE ?: ""
-            applicationVersion = "0.3"
+            applicationVersion = "0.5"
         }
         client?.send(p) { r ->
             if (r is TdApi.Error) {
@@ -152,6 +152,11 @@ object Td {
 
     fun sendAsync(f: TdApi.Function<*>) {
         client?.send(f) { }
+    }
+
+    /** 결과를 기다리지 않되, 오류는 재생 기록에 남김 */
+    fun sendLogged(f: TdApi.Function<*>, what: String) {
+        client?.send(f) { r -> if (r is TdApi.Error) Diag.log("$what 오류 ${r.code} ${r.message}") }
     }
 
     @Suppress("UNCHECKED_CAST")

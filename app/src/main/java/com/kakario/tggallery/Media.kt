@@ -15,7 +15,6 @@ import kotlinx.coroutines.runBlocking
 import org.drinkless.tdlib.TdApi
 import java.io.IOException
 import java.io.InterruptedIOException
-import java.io.RandomAccessFile
 import kotlin.coroutines.coroutineContext
 
 enum class Kind { PHOTO, VIDEO, GIF }
@@ -84,6 +83,30 @@ class MediaLoader(private val scope: CoroutineScope, private val chatId: Long?, 
     val error = MutableStateFlow<String?>(null)
     private val seen = HashSet<String>()
     private var job: Job? = null
+    private val buf = ArrayList<MediaItem>()
+    private var lastEmit = 0L
+
+    /** 화면 갱신은 0.7초에 한 번만 (자료가 많은 방에서 버벅이지 않게) */
+    private fun emit(force: Boolean) {
+        val now = System.currentTimeMillis()
+        if (!force && buf.size > 300 && now - lastEmit < 700) return
+        lastEmit = now
+        if (items.value.size != buf.size) items.value = ArrayList(buf)
+    }
+
+    /** 요청이 너무 잦다는 응답이면 알려준 시간만큼 쉬고 다시 */
+    private suspend fun <T : TdApi.Object> ask(f: TdApi.Function<T>): T {
+        repeat(5) {
+            try {
+                return Td.send(f)
+            } catch (e: TdError) {
+                if (e.code != 429) throw e
+                val sec = Regex("\\d+").find(e.message ?: "")?.value?.toLongOrNull() ?: 5
+                kotlinx.coroutines.delay((sec + 1).coerceAtMost(120) * 1000)
+            }
+        }
+        return Td.send(f)
+    }
 
     fun start() {
         if (job != null) return
@@ -95,6 +118,7 @@ class MediaLoader(private val scope: CoroutineScope, private val chatId: Long?, 
             } catch (e: TdError) {
                 error.value = e.message
             } finally {
+                emit(true)
                 loading.value = false
             }
         }
@@ -102,14 +126,15 @@ class MediaLoader(private val scope: CoroutineScope, private val chatId: Long?, 
 
     private fun add(msgs: Array<TdApi.Message>) {
         val add = msgs.mapNotNull { it.toMedia() }.filter { seen.add(it.key) }
-        if (add.isNotEmpty()) items.value = items.value + add
+        buf += add
+        emit(false)
     }
 
     private suspend fun loadChat(id: Long, filter: TdApi.SearchMessagesFilter) {
         var from = 0L
         var first = true
         while (coroutineContext.isActive) {
-            val r = Td.send(TdApi.SearchChatMessages(id, null, "", null, from, 0, 100, filter))
+            val r = ask(TdApi.SearchChatMessages(id, null, "", null, from, 0, 100, filter))
             if (first) { total.value += r.totalCount; first = false }
             add(r.messages)
             if (r.nextFromMessageId == 0L || r.messages.isEmpty()) break
@@ -120,8 +145,8 @@ class MediaLoader(private val scope: CoroutineScope, private val chatId: Long?, 
     private suspend fun loadAll(filter: TdApi.SearchMessagesFilter) {
         var offset = ""
         var first = true
-        while (coroutineContext.isActive && items.value.size < 20000) {
-            val r = Td.send(TdApi.SearchMessages(chatList, "", offset, 100, filter, null, 0, 0))
+        while (coroutineContext.isActive && buf.size < 20000) {
+            val r = ask(TdApi.SearchMessages(chatList, "", offset, 100, filter, null, 0, 0))
             if (first) { total.value += r.totalCount; first = false }
             add(r.messages)
             if (r.nextOffset.isNullOrEmpty() || r.messages.isEmpty()) break
@@ -157,132 +182,119 @@ class KeyLoader(private val scope: CoroutineScope, private val keysFlow: kotlinx
 
 /**
  * 영상을 내려받으면서 바로 재생(스트리밍)하기 위한 연결 고리.
- * 주소 형태: td://file/<파일번호>?size=<크기>
+ * 실제 읽기는 StreamReader가 하고, 여기서는 플레이어와 텔레그램을 이어줌
  */
 @OptIn(UnstableApi::class)
-class TdDataSource : BaseDataSource(true) {
+class TdDataSource(private val session: Streams.Session) : BaseDataSource(true) {
     private var uri: Uri? = null
-    private var fileId = 0
-    private var pos = 0L
     private var remaining = 0L
-    private var raf: RandomAccessFile? = null
-
-    override fun open(dataSpec: DataSpec): Long {
-        uri = dataSpec.uri
-        transferInitializing(dataSpec)
-        fileId = dataSpec.uri.lastPathSegment?.toIntOrNull() ?: throw IOException("bad uri")
-        val size = dataSpec.uri.getQueryParameter("size")?.toLongOrNull() ?: 0L
-        pos = dataSpec.position
-        remaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) dataSpec.length else size - pos
-        if (!Streams.isActive(fileId)) throw IOException("재생 종료됨")
-        Td.sendAsync(TdApi.DownloadFile(fileId, 32, pos, 0, false))
-        transferStarted(dataSpec)
-        return remaining
-    }
+    private var started = false
+    private val id = session.item.main.id
 
     private fun <T : TdApi.Object> call(f: TdApi.Function<T>): T =
         try {
             runBlocking { Td.send(f) }
         } catch (e: TdError) {
             throw IOException(e.message)
+        } catch (e: InterruptedException) {
+            throw InterruptedIOException("재생 종료됨")
         }
 
-    /** 이미 받아둔 것으로 확인된 끝 위치 — 이 안쪽은 텔레그램에 다시 묻지 않고 바로 읽음 */
-    private var readyEnd = 0L
+    private val reader = StreamReader(object : StreamSource {
+        override fun readyFrom(pos: Long) = call(TdApi.GetFileDownloadedPrefixSize(id, pos)).size
+        override fun status(): DlStatus {
+            val l = call(TdApi.GetFile(id)).local
+            return DlStatus(l.isDownloadingActive, l.downloadOffset, l.downloadedSize, l.isDownloadingCompleted, l.path ?: "")
+        }
+        override fun request(offset: Long) = Td.sendLogged(TdApi.DownloadFile(id, 32, offset, 0, false), "받기 요청")
+        override fun cancel() = Td.sendAsync(TdApi.CancelDownloadFile(id, false))
+    }, session, log = { Diag.log("[$id] $it") })
+
+    override fun open(dataSpec: DataSpec): Long {
+        uri = dataSpec.uri
+        transferInitializing(dataSpec)
+        val size = session.item.size
+        remaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) dataSpec.length else size - dataSpec.position
+        if (remaining < 0) throw IOException("파일 크기를 벗어난 위치")
+        Diag.log("[$id] 읽기 시작 위치=${dataSpec.position} / $size")
+        reader.open(dataSpec.position)
+        started = true
+        transferStarted(dataSpec)
+        return remaining
+    }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
         if (remaining <= 0) return C.RESULT_END_OF_INPUT
-        var waited = 0L
-        var lastAsk = 0L
-        while (true) {
-            // 화면을 나간 영상이면 즉시 멈춤 (뒤에서 계속 받기를 다시 요청하지 않게)
-            if (!Streams.isActive(fileId) || Thread.currentThread().isInterrupted) throw InterruptedIOException("재생 종료됨")
-            if (readyEnd <= pos) {
-                val avail = call(TdApi.GetFileDownloadedPrefixSize(fileId, pos)).size
-                if (avail > 0) readyEnd = pos + avail
-            }
-            if (readyEnd > pos) {
-                val r = raf ?: run {
-                    val path = call(TdApi.GetFile(fileId)).local.path
-                    if (path.isNullOrEmpty()) null else RandomAccessFile(path, "r").also { raf = it }
-                }
-                if (r != null) {
-                    val n = minOf(length.toLong(), readyEnd - pos, remaining).toInt()
-                    r.seek(pos)
-                    val got = r.read(buffer, offset, n)
-                    if (got > 0) {
-                        pos += got
-                        remaining -= got
-                        bytesTransferred(got)
-                        return got
-                    }
-                    readyEnd = pos
-                }
-            }
-            val step = if (waited < 1000) 30L else 120L
-            try {
-                Thread.sleep(step)
-            } catch (e: InterruptedException) {
-                throw InterruptedIOException()
-            }
-            waited += step
-            // 3초 동안 한 바이트도 안 들어오면 이 위치부터 받도록 다시 요청
-            if (waited - lastAsk >= 3000 && Streams.isActive(fileId)) {
-                lastAsk = waited
-                Td.sendAsync(TdApi.DownloadFile(fileId, 32, pos, 0, false))
-            }
-            if (waited > 60_000) throw IOException("영상을 1분 동안 받지 못했어요")
-        }
+        val got = reader.read(buffer, offset, minOf(length.toLong(), remaining).toInt())
+        remaining -= got
+        bytesTransferred(got)
+        return got
     }
 
     override fun getUri(): Uri? = uri
 
     override fun close() {
-        readyEnd = 0
-        try {
-            raf?.close()
-        } catch (_: IOException) {
-        }
-        raf = null
-        if (uri != null) {
-            uri = null
+        uri = null
+        reader.close()
+        if (started) {
+            started = false
             transferEnded()
         }
     }
 }
 
-
 /**
  * 스트리밍 관리: 한 번에 한 영상만 받음.
- * 새 영상을 열면 이전 영상 받기는 바로 끊고, 화면을 나가면 받기 중지 + 임시 파일 삭제 (다운로드 요청한 파일은 제외)
+ * 새 영상을 열면 이전 영상은 끊고, 화면을 나가면 받기 중지 + 임시 파일 삭제.
+ * 같은 파일(반복해서 올라온 영상)이거나 다운로드를 요청한 파일이면 지우지 않음.
  */
 object Streams {
+    class Session(val item: MediaItem) : StreamGate()
+
     private val scope = CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
-    private val active = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+    @Volatile private var current: Session? = null
 
-    fun isActive(id: Int) = id in active
+    fun isStreaming(uid: String) = current?.item?.uid == uid
 
-    private fun requested(id: Int) =
-        Downloader.entries.value.any { it.item.main.id == id && (it.st == Downloader.St.RUN || it.st == Downloader.St.WAIT) }
-
-    /** 새 영상 재생 시작: 다른 영상 스트리밍은 전부 끊기 */
-    fun start(m: MediaItem) {
-        val id = m.main.id
-        active.filter { it != id }.forEach { cut(it) }
-        active.add(id)
+    @Synchronized
+    fun start(m: MediaItem): Session {
+        val old = current
+        val s = Session(m)
+        old?.alive = false
+        current = s
+        Diag.log("[${m.main.id}] 재생 ${m.kind} ${m.width}x${m.height} ${m.duration}초 ${m.size}바이트 ${m.mime}")
+        if (old != null) {
+            if (old.item.uid != m.uid) cut(old.item)
+            else if (old.item.main.id != m.main.id) Td.sendAsync(TdApi.CancelDownloadFile(old.item.main.id, false))
+        }
+        return s
     }
 
-    fun stop(m: MediaItem) = cut(m.main.id)
+    @Synchronized
+    fun stop(s: Session) {
+        s.alive = false
+        if (current === s) {
+            current = null
+            cut(s.item)
+        }
+    }
 
-    private fun cut(id: Int) {
-        active.remove(id)
-        if (requested(id)) return
+    /** 앱을 내려둠: 받기를 쉼 (받아둔 부분은 유지) */
+    fun suspend(s: Session) {
+        s.suspended = true
+        if (!Downloader.requested(s.item.uid)) Td.sendAsync(TdApi.CancelDownloadFile(s.item.main.id, false))
+        Diag.log("[${s.item.main.id}] 앱 내려둠")
+    }
+
+    fun resume(s: Session) { s.suspended = false }
+
+    private fun cut(m: MediaItem) {
         scope.launch {
             repeat(2) {
-                if (id in active) return@launch // 그새 다시 열었으면 건드리지 않음
-                Td.sendAsync(TdApi.CancelDownloadFile(id, false))
-                Td.sendAsync(TdApi.DeleteFile(id))
+                if (isStreaming(m.uid) || Downloader.requested(m.uid)) return@launch
+                Td.sendAsync(TdApi.CancelDownloadFile(m.main.id, false))
+                Td.sendAsync(TdApi.DeleteFile(m.main.id))
                 kotlinx.coroutines.delay(1200)
             }
         }

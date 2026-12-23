@@ -48,6 +48,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -181,32 +182,84 @@ fun TopBar(m: MediaItem, sub: String, rotLocked: Boolean, onRot: () -> Unit, onC
     }
 }
 
+/** 플레이어 + 그 영상의 스트리밍 한 건 */
+private class Playing(val player: ExoPlayer, val session: Streams.Session)
+
 @androidx.annotation.OptIn(UnstableApi::class)
-private fun buildPlayer(ctx: Context, m: MediaItem): ExoPlayer =
-    ExoPlayer.Builder(ctx).also { Streams.start(m) }
-        .setMediaSourceFactory(ProgressiveMediaSource.Factory(DataSource.Factory { TdDataSource() }))
-        // 앞쪽을 넉넉히(최대 2분) 미리 받아 두고, 끊겼다 다시 이어갈 땐 5초 쌓이면 재생
+private fun buildPlayer(ctx: Context, m: MediaItem): Playing {
+    val session = Streams.start(m)
+    val id = m.main.id
+    val player = ExoPlayer.Builder(ctx)
+        .setMediaSourceFactory(ProgressiveMediaSource.Factory(DataSource.Factory { TdDataSource(session) }))
+        // 최대 1분·64MB까지만 미리 받아 둠 (고화질에서 메모리가 모자라 꺼지는 것 방지)
         .setLoadControl(
             androidx.media3.exoplayer.DefaultLoadControl.Builder()
-                .setBufferDurationsMs(30_000, 120_000, 1_500, 5_000)
+                .setBufferDurationsMs(30_000, 60_000, 1_500, 4_000)
+                .setTargetBufferBytes(64 * 1024 * 1024)
                 .build()
         )
-        .setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000)
         .build().apply {
-            setMediaItem(ExoItem.fromUri("td://file/${m.main.id}?size=${if (m.main.size > 0) m.main.size else m.main.expectedSize}"))
-            if (m.kind == Kind.GIF) repeatMode = Player.REPEAT_MODE_ONE
+            if (m.kind == Kind.GIF) {
+                repeatMode = Player.REPEAT_MODE_ONE
+                volume = 0f
+            } else {
+                // 전화·다른 앱 소리와 겹치지 않게, 이어폰이 빠지면 멈추게
+                setAudioAttributes(
+                    androidx.media3.common.AudioAttributes.Builder()
+                        .setUsage(androidx.media3.common.C.USAGE_MEDIA)
+                        .setContentType(androidx.media3.common.C.AUDIO_CONTENT_TYPE_MOVIE).build(), true
+                )
+                setHandleAudioBecomingNoisy(true)
+            }
+            addAnalyticsListener(object : AnalyticsListener {
+                override fun onVideoDecoderInitialized(t: AnalyticsListener.EventTime, name: String, at: Long, took: Long) =
+                    Diag.log("[$id] 영상 디코더 $name")
+                override fun onVideoInputFormatChanged(
+                    t: AnalyticsListener.EventTime, f: androidx.media3.common.Format, r: androidx.media3.exoplayer.DecoderReuseEvaluation?
+                ) = Diag.log("[$id] 영상 형식 ${f.sampleMimeType} ${f.codecs} ${f.width}x${f.height}")
+                override fun onPlaybackStateChanged(t: AnalyticsListener.EventTime, state: Int) =
+                    Diag.log("[$id] 상태 ${listOf("", "정지", "받는중", "재생가능", "끝")[state]} ${t.currentPlaybackPositionMs / 1000}초 앞으로 ${t.totalBufferedDurationMs / 1000}초")
+                override fun onPlayerError(t: AnalyticsListener.EventTime, e: androidx.media3.common.PlaybackException) =
+                    Diag.log("[$id] 오류 ${e.errorCodeName} ${e.cause} ${t.currentPlaybackPositionMs / 1000}초")
+            })
+            setMediaItem(ExoItem.fromUri("td://file/$id"))
             playWhenReady = true
             prepare()
         }
+    return Playing(player, session)
+}
+
+/** 화면을 나가면 정리, 앱을 내려두면 일시정지 + 받기 쉼 */
+@Composable
+private fun ManagePlaying(p: Playing, resumePlay: Boolean) {
+    val owner = LocalContext.current.activity() as? androidx.lifecycle.LifecycleOwner
+    DisposableEffect(p) {
+        val ob = androidx.lifecycle.LifecycleEventObserver { _, e ->
+            if (e == androidx.lifecycle.Lifecycle.Event.ON_STOP) {
+                p.player.pause()
+                Streams.suspend(p.session)
+            } else if (e == androidx.lifecycle.Lifecycle.Event.ON_START && p.session.suspended) {
+                Streams.resume(p.session)
+                if (resumePlay) p.player.play()
+            }
+        }
+        owner?.lifecycle?.addObserver(ob)
+        onDispose {
+            owner?.lifecycle?.removeObserver(ob)
+            Streams.stop(p.session)
+            p.player.release()
+        }
+    }
+}
 
 /** GIF용 단순 반복 재생 */
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 fun SimplePlayer(m: MediaItem) {
     val ctx = LocalContext.current
-    val player = remember(m.key) { buildPlayer(ctx, m) }
-    DisposableEffect(player) { onDispose { player.release(); Streams.stop(m) } }
-    AndroidView(factory = { PlayerView(it).apply { this.player = player; useController = false } }, modifier = Modifier.fillMaxSize())
+    val p = remember(m.key) { buildPlayer(ctx, m) }
+    ManagePlaying(p, resumePlay = true)
+    AndroidView(factory = { PlayerView(it).apply { this.player = p.player; useController = false } }, modifier = Modifier.fillMaxSize())
 }
 
 private enum class DragMode { NONE, SEEK, BRIGHT, VOLUME }
@@ -223,8 +276,9 @@ fun VideoPage(
     val act = ctx.activity()
     val audio = remember { ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val maxVol = remember { audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
-    val player = remember(m.key) { buildPlayer(ctx, m) }
-    DisposableEffect(player) { onDispose { player.release(); Streams.stop(m) } }
+    val playing0 = remember(m.key) { buildPlayer(ctx, m) }
+    val player = playing0.player
+    ManagePlaying(playing0, resumePlay = false)
 
     var playing by remember { mutableStateOf(true) }
     var buffering by remember { mutableStateOf(true) }
@@ -259,8 +313,15 @@ fun VideoPage(
         onDispose { player.removeListener(l) }
     }
     LaunchedEffect(player) {
+        var last = -1L
+        var still = 0
         while (true) {
             pos = player.currentPosition
+            // 재생 중이어야 하는데 5초간 그대로면 기록
+            if (player.playWhenReady && player.playbackState != Player.STATE_ENDED && pos == last) {
+                if (++still % 20 == 0) Diag.log("[${m.main.id}] ${still / 4}초째 멈춤 위치=${pos / 1000}초 상태=${player.playbackState} 앞으로=${player.totalBufferedDuration / 1000}초 막힘=${player.playbackSuppressionReason}")
+            } else still = 0
+            last = pos
             if (player.duration > 0) dur = player.duration
             delay(250)
         }
@@ -274,8 +335,8 @@ fun VideoPage(
 
     fun showHint(s: String) { hint = s; hintTick++ }
     fun togglePlay() {
-        if (ended) { player.seekTo(0); ended = false }
-        player.playWhenReady = !player.playWhenReady
+        if (ended) { player.seekTo(0); ended = false; player.play() } // 끝난 뒤 누르면 처음부터
+        else player.playWhenReady = !player.playWhenReady
         touchTick++
     }
     fun seekBy(ms: Long) {
@@ -378,10 +439,10 @@ fun VideoPage(
                 Text(msg, color = Color(0xBBFFFFFF), fontSize = 12.sp, modifier = Modifier.padding(vertical = 6.dp))
                 Button(onClick = {
                     failed = null
-                    Streams.start(m)
                     val at = player.currentPosition
                     player.prepare(); player.seekTo(at); player.playWhenReady = true
                 }) { Text("이어서 다시 시도") }
+                TextButton(onClick = { Diag.copy(ctx) }) { Text("기록 복사", color = Color.White) }
             }
         }
 
@@ -422,6 +483,7 @@ fun VideoPage(
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("${fmtMs(shown)} / ${fmtMs(dur)}", color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { Diag.copy(ctx); touchTick++ }) { Text("기록 복사", color = Color.White, fontSize = 13.sp) }
                     TextButton(onClick = { fit = !fit; touchTick++ }) { Text(if (fit) "화면 맞춤" else "꽉 채우기", color = Color.White, fontSize = 13.sp) }
                     TextButton(onClick = {
                         val sp = when (player.playbackParameters.speed) { 1f -> 1.25f; 1.25f -> 1.5f; 1.5f -> 2f; 2f -> 0.5f; else -> 1f }

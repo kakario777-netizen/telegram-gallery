@@ -87,7 +87,7 @@ jobs:
 
       - name: APK 빌드
         run: |
-          gradle :app:assembleRelease
+          gradle :app:testReleaseUnitTest :app:assembleRelease
           mkdir -p out
           V=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
           echo "APP_VER=$V" >> "$GITHUB_ENV"

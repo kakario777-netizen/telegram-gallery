@@ -275,6 +275,13 @@ fun SettingsScreen() {
                 }
             }
             HorizontalDivider()
+            Section("문제 해결")
+            val ctx = androidx.compose.ui.platform.LocalContext.current
+            ListItem(
+                headlineContent = { Text("재생 기록 복사") },
+                supportingContent = { Text("영상이 멈췄을 때 눌러서 붙여넣어 주세요 (채팅 내용·파일명은 안 들어가요)") },
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                modifier = Modifier.clickable { Diag.copy(ctx) })
             Spacer(Modifier.height(40.dp))
             TextButton(onClick = { logoutStep = 1 }, modifier = Modifier.fillMaxWidth().padding(16.dp)) {
                 Text("로그아웃", color = MaterialTheme.colorScheme.error, fontSize = 16.sp)

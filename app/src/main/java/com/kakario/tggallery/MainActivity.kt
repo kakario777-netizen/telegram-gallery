@@ -36,6 +36,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val notifyPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -43,6 +45,11 @@ class MainActivity : ComponentActivity() {
         Downloader.init(this)
         Td.init(this)
         Nav.pickFolder = { runCatching { folderPicker.launch(null) } }
+        Nav.askNotify = {
+            if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) runCatching { notifyPerm.launch(android.Manifest.permission.POST_NOTIFICATIONS) }
+        }
         setContent {
             val ctx = LocalContext.current
             val bgv by Prefs.bg.collectAsState()

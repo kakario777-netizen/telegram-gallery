@@ -10,7 +10,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.drinkless.tdlib.TdApi
@@ -116,6 +115,8 @@ object Nav {
 
     /** 다운로드 폴더 고르기 창 띄우기 (MainActivity가 채워 넣음) */
     var pickFolder: () -> Unit = {}
+    /** 다운로드 진행 알림 권한 묻기 */
+    var askNotify: () -> Unit = {}
 }
 
 data class Target(val chatId: Long?, val list: TdApi.ChatList?, val title: String)
@@ -133,6 +134,8 @@ object Downloader {
     data class Entry(val id: Int, val item: MediaItem, val st: St = St.WAIT, val percent: Int = 0, val done: Long = 0, val total: Long = 0)
 
     val entries = MutableStateFlow<List<Entry>>(emptyList())
+
+    fun requested(uid: String) = entries.value.any { it.item.uid == uid && (it.st == St.WAIT || it.st == St.RUN) }
 
     val active get() = entries.value.any { it.st == St.WAIT || it.st == St.RUN }
 
@@ -154,6 +157,8 @@ object Downloader {
             entries.value = entries.value + items.map { Entry(nextId++, it) }
             if (worker?.isActive != true) worker = scope.launch { run() }
         }
+        Nav.askNotify()
+        DownloadService.start(ctx)
         toast("다운로드 ${items.size}개 추가")
     }
 
@@ -163,11 +168,16 @@ object Downloader {
 
     fun cancel(id: Int) {
         val e = entries.value.find { it.id == id } ?: return
+        if (e.st != St.WAIT && e.st != St.RUN) return
+        update(id) { it.copy(st = St.CANCEL) }
         if (e.st == St.RUN) {
-            Td.sendAsync(TdApi.CancelDownloadFile(e.item.main.id, false))
             currentJob?.cancel()
+            // 지금 보고 있는 영상이면 재생은 그대로 둠
+            if (!Streams.isStreaming(e.item.uid)) {
+                Td.sendAsync(TdApi.CancelDownloadFile(e.item.main.id, false))
+                if (e.item.kind != Kind.PHOTO) Td.sendAsync(TdApi.DeleteFile(e.item.main.id))
+            }
         }
-        if (e.st == St.WAIT || e.st == St.RUN) update(id) { it.copy(st = St.CANCEL) }
     }
 
     fun cancelAll() = entries.value.filter { it.st == St.WAIT || it.st == St.RUN }.forEach { cancel(it.id) }
@@ -184,10 +194,10 @@ object Downloader {
         var ok = 0
         var fail = 0
         while (true) {
-            val e = synchronized(this) { entries.value.firstOrNull { it.st == St.WAIT } } ?: break
+            val e = synchronized(this) { entries.value.firstOrNull { it.st == St.WAIT }.also { if (it == null) worker = null } } ?: break
             update(e.id) { it.copy(st = St.RUN) }
             val job = scope.launch {
-                val r = runCatching { save(e) }.getOrDefault(false)
+                val r = runCatching { save(e) }.onFailure { Diag.log("다운로드 실패 ${it.javaClass.simpleName} ${it.message}") }.getOrDefault(false)
                 if (entries.value.find { it.id == e.id }?.st == St.RUN) {
                     update(e.id) { it.copy(st = if (r) St.DONE else St.FAIL, percent = if (r) 100 else it.percent) }
                     if (r) ok++ else fail++
@@ -202,33 +212,46 @@ object Downloader {
     private suspend fun save(e: Entry): Boolean {
         val m = e.item
         val id = m.main.id
-        val wasCached = m.main.local.isDownloadingCompleted
-        val poll = scope.launch {
-            while (isActive) {
-                runCatching {
-                    val f = Td.send(TdApi.GetFile(id))
-                    val total = if (f.size > 0) f.size else f.expectedSize
-                    if (total > 0) update(e.id) { it.copy(percent = (f.local.downloadedSize * 100 / total).toInt(), done = f.local.downloadedSize, total = total) }
-                }
-                delay(500)
+        var f = Td.send(TdApi.GetFile(id))
+        val wasCached = f.local.isDownloadingCompleted
+        var last = -1L
+        var lastGrow = System.currentTimeMillis()
+        var lastKick = lastGrow
+        // 재생과 같은 파일을 함께 받아도 서로 취소되지 않도록, 결과를 기다리는 대신 상태를 보며 진행
+        while (!f.local.isDownloadingCompleted) {
+            val now = System.currentTimeMillis()
+            if (f.local.downloadedSize != last) {
+                last = f.local.downloadedSize
+                lastGrow = now
+                val total = if (f.size > 0) f.size else f.expectedSize
+                if (total > 0) update(e.id) { it.copy(percent = (last * 100 / total).toInt(), done = last, total = total) }
             }
+            if (now - lastGrow > 300_000) return false
+            if (now - lastGrow > 30_000 && now - lastKick > 30_000 && !Streams.isStreaming(m.uid)) {
+                lastKick = now
+                Td.sendAsync(TdApi.CancelDownloadFile(id, false))
+                Td.sendLogged(TdApi.DownloadFile(id, 1, 1, 0, false), "다운로드 요청")
+            } else if (!f.local.isDownloadingActive) {
+                Td.sendLogged(TdApi.DownloadFile(id, 1, 1, 0, false), "다운로드 요청")
+            }
+            delay(700)
+            f = Td.send(TdApi.GetFile(id))
         }
-        val f = try {
-            Td.send(TdApi.DownloadFile(id, 1, 0, 0, true))
-        } finally {
-            poll.cancel()
-        }
-        if (!f.local.isDownloadingCompleted) return false
         val tree = DocumentFile.fromTreeUri(ctx, Uri.parse(Prefs.downloadUri.value ?: return false)) ?: return false
         val (mime, name) = fileNameOf(m)
         val doc = tree.createFile(mime, name) ?: return false
-        withContext(Dispatchers.IO) {
-            ctx.contentResolver.openOutputStream(doc.uri)?.use { out ->
-                File(f.local.path).inputStream().use { it.copyTo(out, 1 shl 16) }
-            } ?: error("저장 실패")
+        try {
+            withContext(Dispatchers.IO) {
+                ctx.contentResolver.openOutputStream(doc.uri)?.use { out ->
+                    File(f.local.path).inputStream().use { it.copyTo(out, 1 shl 16) }
+                } ?: error("저장 실패")
+            }
+        } catch (t: Throwable) {
+            runCatching { doc.delete() } // 쓰다 만 파일은 남기지 않음
+            throw t
         }
         // 큰 영상은 앱 임시 공간에서 지워 용량 확보
-        if (!wasCached && m.kind != Kind.PHOTO) Td.sendAsync(TdApi.DeleteFile(id))
+        if (!wasCached && m.kind != Kind.PHOTO && !Streams.isStreaming(m.uid)) Td.sendAsync(TdApi.DeleteFile(id))
         return true
     }
 
