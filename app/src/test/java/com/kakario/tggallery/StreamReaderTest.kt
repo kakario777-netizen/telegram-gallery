@@ -10,7 +10,7 @@ import java.io.RandomAccessFile
 /** 텔레그램처럼 조각 단위로 받는 가짜 서버 (시간은 sleep으로만 흐름) */
 private class Fake(val size: Int, val part: Int = 64 * 1024, val perMs: Int = 2000) : StreamSource {
     val data = ByteArray(size) { (it * 31 + it / 977).toByte() }
-    val file: File = File.createTempFile("tg", ".bin").apply { deleteOnExit() }
+    val file: File = File.createTempFile("tgtest", ".bin").apply { deleteOnExit() }
     val done = BooleanArray((size + part - 1) / part)
     var active = false
     var offset = 0L
@@ -80,9 +80,9 @@ class StreamReaderTest {
     }
 
     @Test fun 다른_요청이_받는_위치를_바꿔도_되찾는다() {
-        val f = Fake(200_000_000, perMs = 500); val r = reader(f)
-        r.open(150_000_000); f.offset = 1
-        readFully(r, f, 150_000_000, 500_000)
+        val f = Fake(60_000_000, perMs = 500); val r = reader(f)
+        r.open(45_000_000); f.offset = 1
+        readFully(r, f, 45_000_000, 500_000)
         assertTrue(f.now < 5_000)
     }
 
